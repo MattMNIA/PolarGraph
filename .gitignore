@@ -123,3 +123,6 @@ temp.txt
 
 # Firmware secrets (copy secrets.example.h -> secrets.h and fill in)
 secrets.h
+
+# Standalone prototype of the marker styles, kept local only
+marker-studio/

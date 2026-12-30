@@ -1,0 +1,108 @@
+# Deploys polargraph.mattmn.com on every push to main.
+#
+# Runs on a SELF-HOSTED runner (dellprecision3420server) because the app
+# lives on a machine behind home NAT that GitHub cannot reach inbound.
+#
+# SECURITY — this repo is PUBLIC and the runner is a home machine:
+#   * The ONLY trigger is `push` to main. Do NOT add `pull_request` or
+#     `pull_request_target`. A fork PR must never be able to execute code
+#     on this runner.
+#   * The runner executes as `mattmn`, whose sudo is limited to reloading
+#     nginx and restarting polargraph-backend (/etc/sudoers.d/polargraph-deploy).
+#   * Fork PRs from all external contributors require approval, and the
+#     workflow token is read-only.
+name: Deploy PolarGraph
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-polargraph
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  APP: polargraph
+  # The backend runs from this checkout; its venv lives here and is gitignored.
+  LIVE: /home/mattmn/webapps/PolarGraph
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, polargraph]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build frontend
+        working-directory: client
+        run: |
+          # `npm install`, not `npm ci`, on purpose. The committed lockfile is
+          # out of sync with package.json: fresh resolution pulls typescript 7,
+          # while react-scripts 5.0.1 requires 4.9.5, so `npm ci` refuses. The
+          # manual deploys this replaces were running `npm install` too, which
+          # is why the lockfile on the server was permanently modified.
+          # TODO: pin the dep tree and switch back to `npm ci` for reproducible
+          # builds — right now two deploys of the same commit can differ.
+          npm install --no-audit --no-fund
+          CI=false npm run build     # CRA treats warnings as errors otherwise
+
+      - name: Verify build
+        run: |
+          test -f client/build/index.html \
+            || { echo "No index.html in client/build"; exit 1; }
+          echo "Build OK: $(find client/build -type f | wc -l) files"
+
+      - name: Deploy frontend (atomic release)
+        run: |
+          RELEASE="${GITHUB_SHA::7}"
+          echo "RELEASE=$RELEASE" >> "$GITHUB_ENV"
+          mkdir -p "/srv/$APP/releases/$RELEASE"
+          rsync -a --delete client/build/ "/srv/$APP/releases/$RELEASE/"
+          # Flips /srv/polargraph/current, reloads nginx, prunes to 5 releases.
+          activate-release "$APP" "$RELEASE"
+
+      - name: Update backend (only if visualization/ changed)
+        run: |
+          OLD=$(git -C "$LIVE" rev-parse HEAD)
+          git -C "$LIVE" fetch origin --quiet
+
+          CHANGED=$(git -C "$LIVE" diff --name-only "$OLD" "$GITHUB_SHA" -- visualization/ | wc -l)
+          REQ=$(git -C "$LIVE" diff --name-only "$OLD" "$GITHUB_SHA" -- visualization/requirements.txt | wc -l)
+
+          # Safe: .venv and client/build are both gitignored, so this only
+          # moves tracked source. It does discard stray local edits.
+          git -C "$LIVE" reset --hard "$GITHUB_SHA" --quiet
+          echo "backend checkout: $OLD -> ${GITHUB_SHA::7}"
+
+          if [ "$CHANGED" -eq 0 ]; then
+            echo "visualization/ unchanged - leaving the backend running"
+            echo "(avoids interrupting a plot that may be in progress)"
+            exit 0
+          fi
+
+          if [ "$REQ" -gt 0 ]; then
+            echo "requirements.txt changed - updating venv"
+            "$LIVE/visualization/.venv/bin/pip" install -q -r "$LIVE/visualization/requirements.txt"
+          fi
+
+          sudo /usr/bin/systemctl restart polargraph-backend
+          sleep 3
+          sudo /usr/bin/systemctl is-active polargraph-backend
+
+      - name: Smoke test
+        run: |
+          sleep 2
+          site=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+                 -H 'Host: polargraph.mattmn.com' http://127.0.0.1/)
+          echo "nginx     -> $site"
+          [ "$site" = "200" ] || exit 1
+
+          api=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 http://127.0.0.1:9001/)
+          echo "gunicorn  -> $api"
+          case "$api" in 000) echo "backend not responding"; exit 1 ;; esac
+
+          echo "deployed release: $RELEASE"

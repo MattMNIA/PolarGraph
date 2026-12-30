@@ -32,7 +32,7 @@ the whole application.
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/visualize` | Plan a drawing from a board layout; returns preview images and path stats. Pass `sendToController: true` (with `controllerUrl`) to start streaming at the same time. |
-| | `method` is `contour`, `hatch`, `fill`, `oneline`, `flow`, or `poster`. The last three also take `penWidth` (width of the marker's line in mm, default 1.5), `outlines` (default true), and `background` (draw what is behind a person, default false). |
+| | `method` is `contour`, `hatch`, `fill`, `oneline`, `flow`, or `poster`. The last three also take `penWidth` (width of the marker's line in mm, default 1.5), `outlines` (default true), `background` (draw what is behind a person, default false), and `redrawFaces` (replace faces with simple, clean features, default true). |
 | | When sending, `penPauseBefore` and `penPauseAfter` (seconds, 0–2, default 0) add a wait before and after each time the pen goes down, so the gondola can stop swinging. |
 | `POST /api/animation` | Render an animated preview of the planned path. |
 | `POST /api/send-path` | Queue a path for transmission. Takes `controllerUrl`, `path` (a list of `{x, y, penDown}`), and optional `speed`, `reset`, `startPosition`, `penPauseBefore`, `penPauseAfter`. Returns a job id immediately; a background worker handles the batches. |

@@ -66,25 +66,29 @@ def _photo(data: bytes):
 
 
 @lru_cache(maxsize=3)
-def _analysis(data: bytes, width: float, height: float, pen_mm: float):
-    img, faces, mask = _photo(data)
-    return _engine().analyse(img, faces, mask, (0, 0, 1, 1), (width, height), pen_mm)
+def _analysis(data: bytes, width: float, height: float, pen_mm: float, redraw_faces: bool):
+    img, faces, mask = _photo(data)     # the mask stays, so a person is still told apart from the background
+    return _engine().analyse(img, faces if redraw_faces else [], mask, (0, 0, 1, 1), (width, height), pen_mm)
 
 
 @lru_cache(maxsize=32)
-def _layer(data: bytes, width: float, height: float, pen_mm: float, style: str, outlines: bool, which: str):
-    return _engine().layer(_analysis(data, width, height, pen_mm), style, outlines, which)
+def _layer(data: bytes, width: float, height: float, pen_mm: float, redraw_faces: bool,
+           style: str, outlines: bool, which: str):
+    return _engine().layer(_analysis(data, width, height, pen_mm, redraw_faces), style, outlines, which)
 
 
 def image_to_marker_strokes(image_path: str, style: str, x: float, y: float, width: float, height: float,
                             pen_mm: float = DEFAULT_PEN_MM, outlines: bool = True,
-                            background: bool = False) -> Tuple[List[List[Point]], List[str]]:
+                            background: bool = False,
+                            redraw_faces: bool = True) -> Tuple[List[List[Point]], List[str]]:
     """Return (strokes, notes): strokes in board mm, already in drawing order, and remarks for the user.
 
     - style: one of STYLES
     - pen_mm: width of the line the marker really leaves; detail and shading are designed around it
     - outlines: also draw the strongest edges (collars, hands, windows)
     - background: also draw what is behind a person. Without a face the whole picture is always drawn.
+    - redraw_faces: replace faces with simple, clean features. Otherwise they are drawn like the rest of
+      the picture, which keeps the look of a face that is art itself, such as a painting.
     """
     if style not in STYLES:
         raise ValueError(f"unknown marker style {style!r}")
@@ -103,7 +107,7 @@ def image_to_marker_strokes(image_path: str, style: str, x: float, y: float, wid
     engine = _engine()
     try:
         with _lock:
-            size = (data, float(width), float(height), float(pen_mm))
+            size = (data, float(width), float(height), float(pen_mm), bool(redraw_faces))
             strokes = list(_layer(*size, style, bool(outlines), "subject"))
             if background:
                 strokes += _layer(*size, style, False, "background")
@@ -115,7 +119,7 @@ def image_to_marker_strokes(image_path: str, style: str, x: float, y: float, wid
     if too_small:
         notes.append("A face is too small for clean features. Make the picture larger, crop it closer, "
                      "or use a finer marker.")
-    if engine.face_models() is None:
+    if redraw_faces and engine.face_models() is None:
         notes.append("The face finder is not installed, so faces are drawn without clean features.")
     return [[(px + x, py + y) for px, py in stroke.tolist()] for stroke in strokes], notes
 

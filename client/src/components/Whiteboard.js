@@ -402,6 +402,7 @@ const Whiteboard = ({ onOpenMotorControl }) => {
   const [penWidth, setPenWidth] = useState(1.5);
   const [drawOutlines, setDrawOutlines] = useState(true);
   const [drawBackground, setDrawBackground] = useState(false);
+  const [redrawFaces, setRedrawFaces] = useState(true);
 
   // Visualization state
   const [isVisualizing, setIsVisualizing] = useState(false);
@@ -813,9 +814,10 @@ const Whiteboard = ({ onOpenMotorControl }) => {
       penWidth,
       outlines: drawOutlines,
       background: drawBackground,
+      redrawFaces,
       ...overrides,
     };
-  }, [elements, drawingMethod, hatchSpacing, penWidth, drawOutlines, drawBackground]);
+  }, [elements, drawingMethod, hatchSpacing, penWidth, drawOutlines, drawBackground, redrawFaces]);
 
   // Visualization function
   const runVisualization = async () => {
@@ -1599,6 +1601,12 @@ const Whiteboard = ({ onOpenMotorControl }) => {
                             <span>Broad</span>
                           </div>
                         </Field>
+                        <Switch
+                          checked={redrawFaces}
+                          onChange={setRedrawFaces}
+                          label="Redraw faces"
+                          description="Give faces simple, clean features. Turn off for paintings such as the Mona Lisa, to keep the face as it is."
+                        />
                         <Switch
                           checked={drawOutlines}
                           onChange={setDrawOutlines}

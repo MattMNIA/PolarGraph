@@ -301,6 +301,7 @@ def _marker_options(data: dict) -> dict:
         'pen_mm': pen_mm,
         'outlines': _as_bool(data.get('outlines', True)),
         'background': _as_bool(data.get('background', False)),
+        'redraw_faces': _as_bool(data.get('redrawFaces', True)),
     }
 
 

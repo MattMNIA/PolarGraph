@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -7,6 +9,7 @@ from polargraph.marker_styles import MarkerStyleError, image_to_marker_strokes, 
 
 pytest.importorskip("numba")
 
+MONA_LISA = Path(__file__).parents[1] / "images" / "mona_lisa_face.jpg"
 BOX = (100, 50, 120, 90)      # x, y, width, height on the board, mm
 
 
@@ -39,6 +42,25 @@ def test_sending_draws_exactly_what_was_previewed(picture):
     marker_styles._analysis.cache_clear()
     again, _ = image_to_marker_strokes(picture, "oneline", *BOX)
     assert first == again
+
+
+def test_faces_are_only_redrawn_when_asked():
+    if marker_styles._engine().face_models() is None:
+        pytest.skip("the face finder is not installed")
+    x, y, w, h = 0, 0, 125, 150
+    redrawn, _ = image_to_marker_strokes(str(MONA_LISA), "poster", x, y, w, h)
+    default, _ = image_to_marker_strokes(str(MONA_LISA), "poster", x, y, w, h, redraw_faces=True)
+    kept, _ = image_to_marker_strokes(str(MONA_LISA), "poster", x, y, w, h, redraw_faces=False)
+    assert redrawn == default
+
+    def ink(strokes, left, top, right, bottom):
+        image = marker_styles.render_path(plan_marker_path(strokes), w, h, 1.5)
+        k = marker_styles.RENDER_SCALE
+        return (255.0 - image[int(top * h * k):int(bottom * h * k), int(left * w * k):int(right * w * k)]).mean() / 255
+    nose = (.44, .35, .54, .42)         # its bridge is in the painting, but not among the clean features
+    assert ink(redrawn, *nose) == 0 and ink(kept, *nose) > .05
+    sky = (.0, .0, .2, .4)              # the background is left out either way
+    assert ink(redrawn, *sky) == ink(kept, *sky) == 0
 
 
 def test_transparent_parts_are_bare_board(tmp_path):

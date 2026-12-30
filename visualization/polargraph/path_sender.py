@@ -14,10 +14,15 @@ import requests
 ACTIVE_JOB_STATUSES = {"pending", "running", "cancelling"}
 FINAL_JOB_STATUSES = {"completed", "cancelled", "failed"}
 
-# Constants for time estimation
-STEPS_PER_MM = 169.76
-TRAVEL_SPEED = 3500
+# These mirror firmware/polargraph_firmware/polargraph_firmware.ino
+STEPS_PER_MM = 200 * 32 / (12.0 * math.pi)
+MAX_SPEED = 6000  # steps/s: faster requests are capped here, and pen-up moves always run at it
 PEN_SERVO_SETTLE_MS = 400
+
+# How add_pen_pauses makes the controller wait
+MAX_PEN_PAUSE_S = 2.0
+PAUSE_ROCK_STEPS = 32  # one full motor step, about 0.2 mm of string
+PAUSE_CREEP_SPEED = 20  # steps/s, so 1 s of waiting moves the pen about 0.1 mm
 
 def compute_string_lengths(x: float, y: float) -> tuple[float, float]:
     d = 29.0
@@ -33,6 +38,45 @@ def compute_string_lengths(x: float, y: float) -> tuple[float, float]:
     right_len = math.sqrt(dx * dx + y_rel * y_rel)
 
     return left_len, right_len
+
+def point_string_lengths(point: dict) -> tuple[float, float]:
+    """String lengths for a path point, including the small offset that pause points carry."""
+    left, right = compute_string_lengths(point["x"], point["y"])
+    offset = point.get("leftSteps")
+    if offset is not None:
+        # Aim at whole motor steps, so rounding in the firmware can't change how long the pause is.
+        left = (round(left * STEPS_PER_MM) + offset) / STEPS_PER_MM
+        right = round(right * STEPS_PER_MM) / STEPS_PER_MM
+    return left, right
+
+def add_pen_pauses(points: Sequence[dict], before_down: float = 0.0, after_down: float = 0.0) -> List[dict]:
+    """Add a pause before and after each time the pen goes down, so the gondola can stop swinging.
+
+    Both times are in seconds and come on top of the firmware's own wait for the servo. The
+    firmware has no pause command, and it skips moves of zero length, so a pause has to be made
+    of motion too small to matter:
+
+    - Pen up, the firmware always steps at full speed. The left motor rocks one full step back and
+      forth, which is much too quick and small to swing the gondola.
+    - Pen down, it keeps to the speed of each point. The left motor creeps a few microsteps, a
+      fraction of a line width, and the next point takes them back.
+    """
+    rocks = 2 * round(before_down * MAX_SPEED / (2 * PAUSE_ROCK_STEPS))
+    creep = round(after_down * PAUSE_CREEP_SPEED)
+
+    paused: List[dict] = []
+    previous: Optional[dict] = None
+    for point in points:
+        if previous is not None and point["penDown"] and not previous["penDown"]:
+            # The firmware lowers the pen before it moves, so this happens where the last move ended.
+            here = {"x": previous["x"], "y": previous["y"]}
+            for i in range(rocks):
+                paused.append({**here, "penDown": False, "leftSteps": 0 if i % 2 else PAUSE_ROCK_STEPS})
+            if creep:
+                paused.append({**here, "penDown": True, "leftSteps": creep, "speed": PAUSE_CREEP_SPEED})
+        paused.append(point)
+        previous = point
+    return paused
 
 def estimate_path_duration(points: Sequence[dict], speed: int, start_position: Optional[dict] = None) -> float:
     """Estimate the duration of a path in seconds."""
@@ -55,11 +99,9 @@ def estimate_path_duration(points: Sequence[dict], speed: int, start_position: O
         current_pen_down = start_position.get('penDown', False)
     
     for point in points:
-        x = point['x']
-        y = point['y']
         pen_down = point.get('penDown', True)
         
-        l1, l2 = compute_string_lengths(x, y)
+        l1, l2 = point_string_lengths(point)
 
         # Add settle time if pen state changes
         if current_pen_down != pen_down:
@@ -71,7 +113,7 @@ def estimate_path_duration(points: Sequence[dict], speed: int, start_position: O
             max_delta_mm = max(dl1, dl2)
             
             steps = max_delta_mm * STEPS_PER_MM
-            current_speed = speed if pen_down else max(speed, TRAVEL_SPEED)
+            current_speed = min(point.get('speed', speed), MAX_SPEED) if pen_down else MAX_SPEED
             
             if current_speed > 0:
                 total_seconds += steps / current_speed
@@ -229,6 +271,8 @@ class PathSender:
         reset: bool = True,
         status_url: Optional[str] = None,
         cancel_url: Optional[str] = None,
+        pause_before_down: float = 0.0,
+        pause_after_down: float = 0.0,
     ) -> PathSendJob:
         if not controller_url:
             raise ValueError("controller_url required")
@@ -249,6 +293,7 @@ class PathSender:
             # Automatically park the machine at (900, 100) after the job
             park_point = {"x": 900.0, "y": 100.0, "penDown": False}
             job_points.append(park_point)
+            job_points = add_pen_pauses(job_points, pause_before_down, pause_after_down)
         else:
             job_points = normalized
 
@@ -513,12 +558,11 @@ class PathSender:
     def _build_payload(self, job: PathSendJob, batch: List[dict], *, first_batch: bool, last_batch: bool) -> dict:
         converted_batch = []
         for pt in batch:
-            lengths = self._compute_string_lengths(pt["x"], pt["y"])
-            converted_batch.append({
-                "l1": lengths["l1"],
-                "l2": lengths["l2"],
-                "penDown": pt["penDown"]
-            })
+            l1, l2 = point_string_lengths(pt)
+            converted = {"l1": l1, "l2": l2, "penDown": pt["penDown"]}
+            if "speed" in pt:
+                converted["speed"] = pt["speed"]
+            converted_batch.append(converted)
 
         payload = {
             "reset": bool(job.reset) if first_batch else False,

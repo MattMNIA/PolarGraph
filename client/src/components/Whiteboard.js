@@ -76,7 +76,13 @@ const DRAWING_METHODS = [
   { value: 'contour', label: 'Contour', hint: 'Traces edges' },
   { value: 'hatch', label: 'Hatch', hint: 'Cross-hatching' },
   { value: 'fill', label: 'Fill', hint: '2mm sweep' },
+  { value: 'oneline', label: 'One line', hint: 'Few pen lifts' },
+  { value: 'flow', label: 'Flow', hint: 'Follows shapes' },
+  { value: 'poster', label: 'Poster', hint: 'Stripes, black' },
 ];
+
+// Methods designed around the marker's real line width (polargraph/marker_styles.py)
+const MARKER_METHODS = new Set(['oneline', 'flow', 'poster']);
 
 const TEXT_STYLES = [
   { value: 'filled', label: 'Filled' },
@@ -393,6 +399,9 @@ const Whiteboard = ({ onOpenMotorControl }) => {
   // Drawing method state
   const [drawingMethod, setDrawingMethod] = useState('hatch');
   const [hatchSpacing, setHatchSpacing] = useState(15);
+  const [penWidth, setPenWidth] = useState(1.5);
+  const [drawOutlines, setDrawOutlines] = useState(true);
+  const [drawBackground, setDrawBackground] = useState(false);
 
   // Visualization state
   const [isVisualizing, setIsVisualizing] = useState(false);
@@ -402,6 +411,8 @@ const Whiteboard = ({ onOpenMotorControl }) => {
   const [animationController, setAnimationController] = useState(null);
   const [controllerUrl, setControllerUrl] = useState('http://192.168.50.95');
   const [controllerSpeed, setControllerSpeed] = useState(9000);
+  const [penPauseBefore, setPenPauseBefore] = useState(0.3);
+  const [penPauseAfter, setPenPauseAfter] = useState(0.2);
   const [isSendingPath, setIsSendingPath] = useState(false);
   const [pathJobStatus, setPathJobStatus] = useState(null);
   const [pathStatusIssues, setPathStatusIssues] = useState('initial-load');
@@ -799,9 +810,12 @@ const Whiteboard = ({ onOpenMotorControl }) => {
       boardHeight: BOARD_HEIGHT_MM,
       method: drawingMethod,
       spacing: hatchSpacing,
+      penWidth,
+      outlines: drawOutlines,
+      background: drawBackground,
       ...overrides,
     };
-  }, [elements, drawingMethod, hatchSpacing]);
+  }, [elements, drawingMethod, hatchSpacing, penWidth, drawOutlines, drawBackground]);
 
   // Visualization function
   const runVisualization = async () => {
@@ -830,7 +844,11 @@ const Whiteboard = ({ onOpenMotorControl }) => {
       });
 
       if (!response.ok) {
-        throw new Error(`Visualization failed: ${response.statusText}`);
+        // A 400 carries a message meant for the user, such as a picture that is too small
+        const details = response.status === 400 ? await response.json().catch(() => null) : null;
+        const failure = new Error(details?.error || `Visualization failed: ${response.statusText}`);
+        failure.userMessage = details?.error;
+        throw failure;
       }
 
       const result = await response.json();
@@ -851,7 +869,7 @@ const Whiteboard = ({ onOpenMotorControl }) => {
       }
     } catch (error) {
       console.error('Visualization error:', error);
-      alert('Failed to run visualization. Please check the console for details.');
+      alert(error.userMessage || 'Failed to run visualization. Please check the console for details.');
     } finally {
       setIsVisualizing(false);
     }
@@ -953,6 +971,8 @@ const Whiteboard = ({ onOpenMotorControl }) => {
       sendToController: true,
       controllerUrl: trimmedUrl,
       controllerSpeed: Number(controllerSpeed) || 0,
+      penPauseBefore,
+      penPauseAfter,
       controllerReset: true,
       controllerStatusUrl: statusUrl || undefined,
       controllerCancelUrl: cancelUrl || undefined,
@@ -1530,6 +1550,7 @@ const Whiteboard = ({ onOpenMotorControl }) => {
                   <AnimatePresence initial={false}>
                     {drawingMethod === 'hatch' && (
                       <motion.div
+                        key="hatch-options"
                         initial={{ height: 0, opacity: 0 }}
                         animate={{ height: 'auto', opacity: 1 }}
                         exit={{ height: 0, opacity: 0 }}
@@ -1549,6 +1570,47 @@ const Whiteboard = ({ onOpenMotorControl }) => {
                             <span>Wide</span>
                           </div>
                         </Field>
+                      </motion.div>
+                    )}
+                    {MARKER_METHODS.has(drawingMethod) && (
+                      <motion.div
+                        key="marker-options"
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: 'auto', opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={{ duration: 0.25 }}
+                        className="space-y-5 overflow-hidden"
+                      >
+                        <Field
+                          label={`Marker line width — ${penWidth} mm`}
+                          htmlFor="pen-width"
+                          hint="Measure a line your marker drew. Detail and shading are designed around it."
+                        >
+                          <RangeInput
+                            id="pen-width"
+                            min="1"
+                            max="6"
+                            step="0.5"
+                            value={penWidth}
+                            onChange={(e) => setPenWidth(parseFloat(e.target.value))}
+                          />
+                          <div className="flex justify-between text-xs opacity-60">
+                            <span>Fine</span>
+                            <span>Broad</span>
+                          </div>
+                        </Field>
+                        <Switch
+                          checked={drawOutlines}
+                          onChange={setDrawOutlines}
+                          label="Key outlines"
+                          description="Collars, hands, windows and similar."
+                        />
+                        <Switch
+                          checked={drawBackground}
+                          onChange={setDrawBackground}
+                          label="Background"
+                          description="Draw what is behind a person. Pictures without a face are always drawn whole."
+                        />
                       </motion.div>
                     )}
                   </AnimatePresence>
@@ -1587,6 +1649,9 @@ const Whiteboard = ({ onOpenMotorControl }) => {
               <div className="space-y-8">
                 <Card className="p-6">
                   <StatGrid items={resultStats} />
+                  {visualizationResult?.notes?.map((note) => (
+                    <p key={note} className="mt-4 text-sm opacity-80">{note}</p>
+                  ))}
                 </Card>
 
                 <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
@@ -1722,6 +1787,36 @@ const Whiteboard = ({ onOpenMotorControl }) => {
                       </option>
                     ))}
                   </Select>
+                </Field>
+
+                <Field
+                  label={`Pause before pen down — ${penPauseBefore.toFixed(1)} s`}
+                  htmlFor="pen-pause-before"
+                  hint="Lets the rig stop swinging after it moves to the next line. The motors hum while it waits."
+                >
+                  <RangeInput
+                    id="pen-pause-before"
+                    min="0"
+                    max="2"
+                    step="0.1"
+                    value={penPauseBefore}
+                    onChange={(event) => setPenPauseBefore(parseFloat(event.target.value))}
+                  />
+                </Field>
+
+                <Field
+                  label={`Pause after pen down — ${penPauseAfter.toFixed(1)} s`}
+                  htmlFor="pen-pause-after"
+                  hint="Lets the knock of the pen landing die out before the line starts."
+                >
+                  <RangeInput
+                    id="pen-pause-after"
+                    min="0"
+                    max="2"
+                    step="0.1"
+                    value={penPauseAfter}
+                    onChange={(event) => setPenPauseAfter(parseFloat(event.target.value))}
+                  />
                 </Field>
               </div>
 

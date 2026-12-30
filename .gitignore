@@ -126,3 +126,6 @@ secrets.h
 
 # Standalone prototype of the marker styles, kept local only
 marker-studio/
+
+# Image processing notebook and its version history, kept local only
+visualization/notebooks/

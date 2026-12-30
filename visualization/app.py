@@ -35,7 +35,14 @@ except ImportError:
 # Add the current directory to Python path for imports
 sys.path.insert(0, str(Path(__file__).parent))
 
-from polargraph.path_sender import PathSender, PathSenderBusyError, estimate_path_duration  # noqa: E402
+from polargraph import marker_styles  # noqa: E402
+from polargraph.path_sender import (  # noqa: E402
+    MAX_PEN_PAUSE_S,
+    PathSender,
+    PathSenderBusyError,
+    add_pen_pauses,
+    estimate_path_duration,
+)
 
 app = Flask(__name__, static_folder="../client/build", static_url_path="/")
 if CORS:
@@ -282,6 +289,35 @@ def _as_bool(value):
     return bool(value)
 
 
+def _marker_options(data: dict) -> dict:
+    """Settings of the marker styles, as keyword arguments for image_to_marker_strokes."""
+    try:
+        pen_mm = float(data.get('penWidth', marker_styles.DEFAULT_PEN_MM))
+    except (TypeError, ValueError):
+        raise marker_styles.MarkerStyleError('penWidth must be a number of millimetres')
+    if not 0.5 <= pen_mm <= 20:
+        raise marker_styles.MarkerStyleError('penWidth must be between 0.5 and 20 mm')
+    return {
+        'pen_mm': pen_mm,
+        'outlines': _as_bool(data.get('outlines', True)),
+        'background': _as_bool(data.get('background', False)),
+    }
+
+
+def _pen_pauses(data: dict) -> tuple:
+    """Seconds to wait before and after the pen goes down, on top of the firmware's own wait."""
+    pauses = []
+    for name in ('penPauseBefore', 'penPauseAfter'):
+        try:
+            seconds = float(data.get(name, 0))
+        except (TypeError, ValueError):
+            raise ValueError(f'{name} must be a number of seconds')
+        if not 0 <= seconds <= MAX_PEN_PAUSE_S:
+            raise ValueError(f'{name} must be between 0 and {MAX_PEN_PAUSE_S:g} seconds')
+        pauses.append(seconds)
+    return tuple(pauses)
+
+
 def _serve_static_index():
     static_dir = app.static_folder or str(Path(__file__).parent / 'static')
     return send_from_directory(static_dir, "index.html")
@@ -338,6 +374,10 @@ def visualize():
         controller_speed_value = data.get('controllerSpeed', data.get('controller_speed', 1800))
         controller_reset = _as_bool(data.get('controllerReset', True))
         controller_start = data.get('controllerStartPosition') or data.get('startPosition')
+        try:
+            pause_before_down, pause_after_down = _pen_pauses(data)
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
 
         if not images and not text_elements:
             return jsonify({'error': 'No images or text elements provided'}), 400
@@ -392,6 +432,10 @@ def visualize():
                 # Process each image and text element using the selected method and collect all paths
                 all_contour_paths = []
                 all_hatch_paths = []
+                marker_strokes = []
+                notes = []
+                use_marker_style = method in marker_styles.STYLES
+                marker_options = _marker_options(data) if use_marker_style else {}
                 total_path_length = 0
 
                 # Process image elements
@@ -443,6 +487,13 @@ def visualize():
                             
                         pixel_paths = pixel_paths_contour
                         intermediates = intermediates_contour
+                    elif use_marker_style:
+                        strokes, image_notes = marker_styles.image_to_marker_strokes(
+                            image_path, method, x, y, width, height, **marker_options
+                        )
+                        marker_strokes.extend(strokes)
+                        notes.extend(note for note in image_notes if note not in notes)
+                        total_path_length += sum(len(stroke) for stroke in strokes)
                     else:
                         # Default to contour
                         pixel_paths, paths, intermediates = image_to_contour_paths(
@@ -541,20 +592,28 @@ def visualize():
                     combined_path.extend(combine_image_paths(all_contour_paths))
                 if all_hatch_paths:
                     combined_path.extend(combine_image_paths(all_hatch_paths))
+                if marker_strokes:
+                    combined_path.extend(marker_styles.plan_marker_path(marker_strokes, marker_options['pen_mm']))
 
                 if combined_path:
                     path_points = _flatten_path_for_transmission(combined_path)
 
                     # Draw only the pen-down paths (exclude travel paths)
-                    for point in combined_path:
-                        if len(point) >= 3 and point[2]:  # point[2] is pen_down boolean
-                            x, y = point[0], point[1]
-                            # Convert to image coordinates (Y increases downward in images, but we want Y=0 at top)
-                            # The combined_path uses whiteboard coordinates where Y=0 is at the top
-                            img_x, img_y = int(x), int(y)
+                    if use_marker_style:
+                        # These styles are designed around the line width, so show it as it will be
+                        board_img = marker_styles.render_path(
+                            combined_path, board_width, board_height, marker_options['pen_mm']
+                        )
+                    else:
+                        for point in combined_path:
+                            if len(point) >= 3 and point[2]:  # point[2] is pen_down boolean
+                                x, y = point[0], point[1]
+                                # Convert to image coordinates (Y increases downward in images, but we want Y=0 at top)
+                                # The combined_path uses whiteboard coordinates where Y=0 is at the top
+                                img_x, img_y = int(x), int(y)
 
-                            # Draw a small dot for each point in the drawing path
-                            cv2.circle(board_img, (img_x, img_y), 1, (0, 0, 0), -1)
+                                # Draw a small dot for each point in the drawing path
+                                cv2.circle(board_img, (img_x, img_y), 1, (0, 0, 0), -1)
 
                     # Create a combined whiteboard preview with drawing path overlaid
                     try:
@@ -570,17 +629,21 @@ def visualize():
                         preview_image = None
                         if combined_bg is not None:
                             # Start with the combined images
+                            if use_marker_style:
+                                combined_bg = cv2.resize(combined_bg, board_img.shape[::-1], interpolation=cv2.INTER_LINEAR)
+                                combined_bg = np.uint8(combined_bg * (board_img[:, :, None] / 255.0))
                             combined_img = Image.fromarray(combined_bg)
 
-                            # Overlay the drawing path on top
-                            draw = ImageDraw.Draw(combined_img)
+                            if not use_marker_style:
+                                # Overlay the drawing path on top
+                                draw = ImageDraw.Draw(combined_img)
 
-                            # Draw the pen-down paths as dots on the combined image
-                            for point in combined_path:
-                                if len(point) >= 3 and point[2]:  # point[2] is pen_down boolean
-                                    x, y = point[0], point[1]
-                                    # Draw small dots for the path
-                                    draw.ellipse([x-1, y-1, x+1, y+1], fill='black')
+                                # Draw the pen-down paths as dots on the combined image
+                                for point in combined_path:
+                                    if len(point) >= 3 and point[2]:  # point[2] is pen_down boolean
+                                        x, y = point[0], point[1]
+                                        # Draw small dots for the path
+                                        draw.ellipse([x-1, y-1, x+1, y+1], fill='black')
 
                             combined_path_file = os.path.join(os.path.dirname(__file__), 'combined_whiteboard.png')
                             combined_img.save(combined_path_file)
@@ -625,12 +688,14 @@ def visualize():
                                 reset=controller_reset,
                                 status_url=status_url,
                                 cancel_url=cancel_url,
+                                pause_before_down=pause_before_down,
+                                pause_after_down=pause_after_down,
                             )
                             controller_status_cache.set_status_url(status_url)
                             job_info = {
                                 'jobId': job.job_id,
                                 'status': job.status,
-                                'totalPoints': len(path_points),
+                                'totalPoints': len(job.points),
                                 'batchSize': job.batch_size,
                                 'paused': job.paused,
                                 'cancelUrl': cancel_url,
@@ -660,7 +725,10 @@ def visualize():
                         calc_speed = int(controller_speed_value)
                     except (TypeError, ValueError):
                         calc_speed = 1800
-                    estimated_time = estimate_path_duration(path_points, max(1, calc_speed))
+                    estimated_time = estimate_path_duration(
+                        add_pen_pauses(path_points, pause_before_down, pause_after_down),
+                        max(1, calc_speed),
+                    )
 
                 response_payload = {
                     'success': True,
@@ -673,7 +741,8 @@ def visualize():
                     'pathImage': path_preview,
                     'animationUrl': '/api/animation',  # Placeholder
                     'downloadUrl': '/api/download',  # Placeholder
-                    'output': f"Processed {len(images)} images using {method} method with spacing {spacing}"
+                    'output': f"Processed {len(images)} images using {method} method with spacing {spacing}",
+                    'notes': notes
                 }
                 if include_path_points:
                     response_payload['pathPoints'] = path_points
@@ -682,6 +751,8 @@ def visualize():
 
                 return jsonify(response_payload)
 
+            except marker_styles.MarkerStyleError as e:
+                return jsonify({'error': str(e)}), 400
             except Exception as e:
                 print(f"Processing failed: {e}")
                 traceback.print_exc()
@@ -747,6 +818,9 @@ def create_animation():
                 # Process each image using the selected method
                 all_contour_paths = []
                 all_hatch_paths = []
+                marker_strokes = []
+                use_marker_style = method in marker_styles.STYLES
+                marker_options = _marker_options(data) if use_marker_style else {}
                 for i, image_path in enumerate(image_paths):
                     pos_idx = i * 4
                     x, y, width, height = positions[pos_idx:pos_idx+4]
@@ -779,6 +853,11 @@ def create_animation():
                             all_contour_paths.append(paths_contour)
                         if paths_fill:
                             all_hatch_paths.append(paths_fill)
+                    elif use_marker_style:
+                        strokes, _ = marker_styles.image_to_marker_strokes(
+                            image_path, method, x, y, width, height, **marker_options
+                        )
+                        marker_strokes.extend(strokes)
                     else:
                         pixel_paths, paths, intermediates = image_to_contour_paths(
                             image_path, board_width, board_height, x, y, width, height
@@ -862,7 +941,7 @@ def create_animation():
                     if paths:
                         all_contour_paths.append(paths)
 
-                if not all_contour_paths and not all_hatch_paths:
+                if not all_contour_paths and not all_hatch_paths and not marker_strokes:
                     return jsonify({'error': 'No paths found'}), 400
 
                 # Combine all paths
@@ -871,6 +950,8 @@ def create_animation():
                     combined_path.extend(combine_image_paths(all_contour_paths))
                 if all_hatch_paths:
                     combined_path.extend(combine_image_paths(all_hatch_paths))
+                if marker_strokes:
+                    combined_path.extend(marker_styles.plan_marker_path(marker_strokes, marker_options['pen_mm']))
 
                 # Filter to only pen-down points
                 drawing_points = [point for point in combined_path if len(point) >= 3 and point[2]]
@@ -881,34 +962,40 @@ def create_animation():
                 # Create animation frames using PIL (much more lightweight)
                 from PIL import Image, ImageDraw, ImageFont
 
-                # Create base white image
-                # Optimization: Use a persistent image object and draw incrementally
-                # This prevents O(N^2) redrawing which causes timeouts on Raspberry Pi
-                current_frame = Image.new('RGB', (board_width, board_height), 'white')
-                draw = ImageDraw.Draw(current_frame)
-
-                frames = []
-
-                # Calculate frame step for performance
                 total_points = len(drawing_points)
-                # Limit frames for performance - reduced to 60 for Pi compatibility
-                max_frames = min(60, total_points)
-                step = max(1, total_points // max_frames)
 
-                # Create frames - draw incrementally
-                for i in range(0, total_points, step):
-                    # Determine the chunk of points to draw for this frame
-                    chunk_end = min(i + step, total_points)
-                    points_chunk = drawing_points[i:chunk_end]
+                if use_marker_style:
+                    frames = marker_styles.animation_frames(
+                        combined_path, board_width, board_height, marker_options['pen_mm']
+                    )
+                else:
+                    # Create base white image
+                    # Optimization: Use a persistent image object and draw incrementally
+                    # This prevents O(N^2) redrawing which causes timeouts on Raspberry Pi
+                    current_frame = Image.new('RGB', (board_width, board_height), 'white')
+                    draw = ImageDraw.Draw(current_frame)
 
-                    # Draw only the new points onto the existing frame
-                    for point in points_chunk:
-                        x, y = point[0], point[1]
-                        # Draw small dots exactly like the preview
-                        draw.ellipse([x-1, y-1, x+1, y+1], fill='black')
+                    frames = []
 
-                    # Save a copy of the current state
-                    frames.append(current_frame.copy())
+                    # Calculate frame step for performance
+                    # Limit frames for performance - reduced to 60 for Pi compatibility
+                    max_frames = min(60, total_points)
+                    step = max(1, total_points // max_frames)
+
+                    # Create frames - draw incrementally
+                    for i in range(0, total_points, step):
+                        # Determine the chunk of points to draw for this frame
+                        chunk_end = min(i + step, total_points)
+                        points_chunk = drawing_points[i:chunk_end]
+
+                        # Draw only the new points onto the existing frame
+                        for point in points_chunk:
+                            x, y = point[0], point[1]
+                            # Draw small dots exactly like the preview
+                            draw.ellipse([x-1, y-1, x+1, y+1], fill='black')
+
+                        # Save a copy of the current state
+                        frames.append(current_frame.copy())
 
                 # Ensure we have at least one frame
                 if not frames:
@@ -946,6 +1033,8 @@ def create_animation():
                     'duration': f"{len(frames) * 0.05:.1f}s"
                 })
 
+            except marker_styles.MarkerStyleError as e:
+                return jsonify({'error': str(e)}), 400
             except Exception as e:
                 print(f"Animation creation failed: {e}")
                 traceback.print_exc()
@@ -981,6 +1070,7 @@ def queue_path_transmission():
 
         try:
             points = _normalize_transmission_points(raw_points)
+            pause_before_down, pause_after_down = _pen_pauses(data)
         except ValueError as exc:
             return jsonify({'error': str(exc)}), 400
 
@@ -1013,6 +1103,8 @@ def queue_path_transmission():
                 reset=reset,
                 status_url=status_url,
                 cancel_url=cancel_url,
+                pause_before_down=pause_before_down,
+                pause_after_down=pause_after_down,
             )
             controller_status_cache.set_status_url(status_url)
         except PathSenderBusyError:
@@ -1022,7 +1114,7 @@ def queue_path_transmission():
             'success': True,
             'jobId': job.job_id,
             'status': job.status,
-            'totalPoints': len(points),
+            'totalPoints': len(job.points),
             'batchSize': job.batch_size,
             'paused': job.paused,
             'cancelUrl': cancel_url,
@@ -1098,6 +1190,16 @@ if __name__ == '__main__':
         print(f"✗ Failed to import polargraph: {e}")
         print("Make sure you're running from the visualization directory")
         sys.exit(1)
+
+    def prepare_marker_styles():
+        """Compile the marker styles in the background, so the first preview doesn't have to wait for it."""
+        try:
+            marker_styles.warm_up()
+            print("✓ Marker styles ready")
+        except Exception as e:
+            print(f"✗ Marker styles are not available: {e}")
+
+    threading.Thread(target=prepare_marker_styles, name="marker-styles-warm-up", daemon=True).start()
 
     port = int(os.environ.get('PORT', 8001))
     print(f"Starting Flask server on port {port}")

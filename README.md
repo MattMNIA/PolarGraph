@@ -26,7 +26,9 @@ image ──▶ OpenCV                ──▶ path planner            ──�
 1. **Trace.** `polargraph/image_processing.py` reduces the image to pen strokes, in one of three
    modes: `contour` (edge outlines with centerline extraction), `hatch` (outlines plus angled
    hatching whose density follows image brightness), or `fill` (outlines plus solid fill of dark
-   regions).
+   regions). Three marker styles in `polargraph/marker_styles.py` are designed around the real width
+   of the marker's line and draw clean faces: `oneline` (one long wandering line, few pen lifts),
+   `flow` (strokes that follow the shapes), and `poster` (bare board, stripes, solid black).
 2. **Plan.** `polargraph/path_planner.py` splits and merges contours where they nearly touch,
    orders them nearest-neighbour to cut travel, then interpolates every stroke to a fixed step
    size and marks each point pen-up or pen-down.
@@ -54,7 +56,7 @@ live outside the repo — ask if you want them.
 
 ## Running it
 
-**Backend** (Python 3.8+):
+**Backend** (Python 3.10+):
 
 ```bash
 cd visualization
